@@ -1,0 +1,57 @@
+# Environment
+.env
+.env.*
+!.env.example
+!**/.env.example
+!.env.test
+!**/.env.test
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+build/
+dist/
+*.egg-info/
+
+# Alembic
+alembic/__pycache__/
+alembic/versions/__pycache__/
+
+# Database
+*.db
+*.sqlite3
+
+# Logs
+*.log
+logs/
+
+# Type checkers
+.pyright/
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+.AppleDouble
+.LSOverride
+
+# Test cache / coverage
+.pip-tools-cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.coverage
+htmlcov/

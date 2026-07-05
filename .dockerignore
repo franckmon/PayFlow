@@ -1,0 +1,40 @@
+# Virtual environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.pip-tools-cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# IDE and local tooling
+.idea/
+.vscode/
+
+# Secrets and VCS
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+
+# OS
+.DS_Store
+Thumbs.db
+.AppleDouble
+.LSOverride
+
+# Tests and docs
+tests
+scripts
+*.md
+
+# CI / dev-only
+.github
+
+# Docker context
+docker-compose*.yml

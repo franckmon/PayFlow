@@ -1,0 +1,10 @@
+TEST_API_KEY = "pk_payflow_unit_test_api_key_32chars_v1ab"
+TEST_OPS_API_KEY = "ops_payflow_unit_test_ops_key_32chars_v1"
+TEST_WEBHOOK_SIGNING_SECRET = "whsec_payflow_unit_test_webhook_secret_v1_xy"
+TEST_REDIS_PASSWORD = "redis_pw_payflow_unit_test_24chars"
+
+PRODUCTION_API_KEY = "pk_payflow_production_api_key_32chars_v1ab"
+PRODUCTION_OPS_API_KEY = "ops_payflow_production_ops_key_32chars_v1"
+PRODUCTION_WEBHOOK_SIGNING_SECRET = "whsec_payflow_prod_webhook_signing_secret_v1"
+PRODUCTION_REDIS_PASSWORD = "redis_pw_payflow_production_24chars"
+PRODUCTION_PSP_API_KEY = "psp_payflow_production_api_key_32chars_v1"

@@ -1,0 +1,80 @@
+x-app-extensions: &app-extensions
+  PORTFOLIO_EXTENSIONS_ENABLED: "true"
+  WEBHOOK_OUTBOX_ENABLED: ${WEBHOOK_OUTBOX_ENABLED:-true}
+  REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:-redis_pw_payflow_docker_dev_24chars}@redis:6379/0}
+  RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+  PSP_CHARGE_URL: ${PSP_CHARGE_URL:-}
+  PSP_API_KEY: ${PSP_API_KEY:-}
+  RECONCILIATION_POLL_INTERVAL_SECONDS: ${RECONCILIATION_POLL_INTERVAL_SECONDS:-30}
+
+services:
+  api:
+    environment:
+      <<: *app-extensions
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  dispatcher:
+    environment:
+      <<: *app-extensions
+
+  consumer:
+    environment:
+      <<: *app-extensions
+
+  redis:
+    image: redis:7-alpine
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:-redis_pw_payflow_docker_dev_24chars}",
+      ]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_pw_payflow_docker_dev_24chars}
+    restart: unless-stopped
+
+  webhook-dispatcher:
+    build: .
+    command: ["python", "-m", "app.workers.webhook_dispatcher"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *app-extensions
+    restart: unless-stopped
+
+  reconciliation:
+    build: .
+    command: ["python", "-m", "app.workers.reconciliation_worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      <<: *app-extensions
+    restart: unless-stopped
+
+volumes:
+  redis_data:

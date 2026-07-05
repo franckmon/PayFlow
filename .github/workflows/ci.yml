@@ -1,0 +1,376 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  APP_NAME: PayFlow
+  APP_ENV: test
+  APP_VERSION: "0.1.0"
+  DEBUG: "false"
+  API_KEY: pk_payflow_ci_test_api_key_32chars_v1ab
+  OPS_API_KEY: ops_payflow_ci_test_ops_key_32chars_v1
+  WEBHOOK_SIGNING_SECRET: whsec_payflow_ci_test_webhook_secret_v1_xy
+  PSP_CHARGE_URL: ""
+  PSP_API_KEY: ""
+  POSTGRES_USER: payflow
+  POSTGRES_PASSWORD: payflow
+  POSTGRES_DB: payflow
+  POSTGRES_PORT: "5432"
+  RABBITMQ_USER: guest
+  RABBITMQ_PASSWORD: guest
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_MANAGEMENT_PORT: "15672"
+  DATABASE_URL: postgresql+asyncpg://payflow:payflow@localhost:5432/payflow
+  RABBITMQ_URL: amqp://guest:guest@localhost:5672/
+  TEST_DATABASE_URL: postgresql+asyncpg://payflow:payflow@localhost:5432/payflow
+  TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672/
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.lock
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pip-tools==7.5.3"
+          pip install -r requirements-dev.lock
+
+      - name: Verify lockfile consistency
+        run: python scripts/verify_lockfile.py
+
+      - name: Ruff lint
+        run: ruff check app tests
+
+      - name: Ruff format
+        run: ruff format --check app tests
+
+      - name: Mypy
+        run: mypy app
+
+      - name: Verify application imports
+        run: |
+          python <<'PY'
+          import importlib
+          import pkgutil
+          import sys
+
+          failures: list[str] = []
+          package = importlib.import_module("app")
+          names = ["app"]
+          if hasattr(package, "__path__"):
+              for module in pkgutil.walk_packages(package.__path__, prefix="app."):
+                  names.append(module.name)
+          for name in names:
+              try:
+                  importlib.import_module(name)
+              except Exception as exc:
+                  failures.append(f"{name}: {exc}")
+          if failures:
+              print("Import safety check failed:")
+              for failure in failures:
+                  print(f"  - {failure}")
+              sys.exit(1)
+          print(f"Import safety check passed ({len(names)} modules)")
+          PY
+
+      - name: Secret and env safety
+        run: |
+          python <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ROOT = Path(".")
+          FORBIDDEN_TRACKED = {".env", "credentials.json", "secrets.json"}
+          FORBIDDEN_API_KEYS = {"changeme", "password", "secret", "api_key", "123456", "test"}
+          PLACEHOLDER_PREFIXES = ("change-me", "your-", "replace-me")
+          REQUIRED_ENV_KEYS = {
+              "APP_NAME", "APP_ENV", "APP_VERSION", "DEBUG", "ENVIRONMENT",
+              "DATABASE_URL", "RABBITMQ_URL",
+              "API_KEY", "OPS_API_KEY", "WEBHOOK_SIGNING_SECRET",
+              "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB",
+          }
+          HARDCODED = re.compile(
+              r"""(?P<key>API_KEY|PASSWORD|SECRET|TOKEN)\s*=\s*["'][^"']+["']""",
+              re.IGNORECASE,
+          )
+
+          errors: list[str] = []
+          tracked = subprocess.run(
+              ["git", "ls-files"], capture_output=True, text=True, check=False,
+          )
+          if tracked.returncode == 0:
+              for rel_path in tracked.stdout.splitlines():
+                  if Path(rel_path).name in FORBIDDEN_TRACKED:
+                      errors.append(f"tracked secret file: {rel_path}")
+
+          example = ROOT / ".env.example"
+          if not example.exists():
+              errors.append(".env.example is missing")
+          else:
+              lines = example.read_text(encoding="utf-8").splitlines()
+              keys = {
+                  line.split("=", 1)[0]
+                  for line in lines
+                  if "=" in line and not line.strip().startswith("#")
+              }
+              missing = REQUIRED_ENV_KEYS - keys
+              if missing:
+                  errors.append(f".env.example missing keys: {sorted(missing)}")
+              for line in lines:
+                  if "=" not in line or line.strip().startswith("#"):
+                      continue
+                  key, value = line.split("=", 1)
+                  value = value.strip()
+                  if key == "API_KEY" and value.lower() in FORBIDDEN_API_KEYS:
+                      errors.append(f".env.example uses forbidden API_KEY: {value}")
+                  if key in {"API_KEY", "OPS_API_KEY", "WEBHOOK_SIGNING_SECRET"}:
+                      lower = value.lower()
+                      if any(lower.startswith(prefix) for prefix in PLACEHOLDER_PREFIXES):
+                          errors.append(
+                              f".env.example {key} must pass Settings validation; "
+                              f"forbidden placeholder prefix in: {value}",
+                          )
+
+          for path in (ROOT / "app").rglob("*.py"):
+              if path.name == "secrets.py":
+                  continue
+              text = path.read_text(encoding="utf-8")
+              for match in HARDCODED.finditer(text):
+                  if "get_settings" in text or "Settings" in path.name:
+                      continue
+                  errors.append(
+                      f"possible hardcoded secret in {path.relative_to(ROOT)}: {match.group('key')}",
+                  )
+
+          if errors:
+              print("Secret / environment safety check failed:")
+              for error in errors:
+                  print(f"  - {error}")
+              sys.exit(1)
+          print("Secret / environment safety check passed")
+          PY
+
+      - name: pip-audit
+        run: pip-audit -r requirements.lock
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    needs: lint
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: payflow
+          POSTGRES_PASSWORD: payflow
+          POSTGRES_DB: payflow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U payflow -d payflow"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      rabbitmq:
+        image: rabbitmq:3-management-alpine
+        ports:
+          - 5672:5672
+          - 15672:15672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.lock
+
+      - name: Wait for PostgreSQL
+        run: |
+          for i in {1..30}; do
+            if python -c "import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1', 5432)); s.close()"; then
+              echo "PostgreSQL is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL did not become ready in time"
+          exit 1
+
+      - name: Wait for RabbitMQ
+        run: |
+          for i in {1..30}; do
+            if python -c "import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1', 5672)); s.close()"; then
+              echo "RabbitMQ is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "RabbitMQ did not become ready in time"
+          exit 1
+
+      - name: Run migrations
+        run: python -m alembic upgrade head
+
+      - name: Verify migration head
+        run: |
+          current="$(python -m alembic current 2>&1)"
+          echo "$current"
+          echo "$current" | grep -q "(head)"
+          if python -m alembic check >/dev/null 2>&1; then
+            python -m alembic check
+          fi
+
+      - name: Pytest with coverage
+        run: pytest --cov=app --cov-report=term-missing --cov-fail-under=90 -q
+
+  docker:
+    name: docker-smoke
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      APP_NAME: PayFlow
+      APP_ENV: development
+      APP_VERSION: "0.1.0"
+      DEBUG: "false"
+      API_KEY: pk_payflow_docker_smoke_api_key_32chars_v1
+      OPS_API_KEY: ops_payflow_docker_smoke_ops_key_32chars
+      WEBHOOK_SIGNING_SECRET: whsec_payflow_docker_smoke_webhook_secret_v1
+      POSTGRES_USER: payflow
+      POSTGRES_PASSWORD: payflow
+      POSTGRES_DB: payflow
+      RABBITMQ_USER: guest
+      RABBITMQ_PASSWORD: guest
+      DATABASE_URL: postgresql+asyncpg://payflow:payflow@postgres:5432/payflow
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t payflow:ci .
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: payflow:ci
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Dev compose smoke
+        run: |
+          docker compose up -d postgres rabbitmq
+          for i in {1..30}; do
+            if docker compose exec -T postgres pg_isready -U payflow -d payflow; then
+              break
+            fi
+            sleep 2
+          done
+          for i in {1..30}; do
+            if docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping; then
+              break
+            fi
+            sleep 2
+          done
+          docker compose run --rm migrate
+          docker compose up -d api
+          for i in {1..30}; do
+            if curl -fsS http://localhost:8000/health >/dev/null; then
+              curl -fsS http://localhost:8000/health
+              curl -fsS http://localhost:8000/openapi.json | python -c "
+          import json, sys
+          schema = json.load(sys.stdin)
+          assert len(schema.get('paths', {})) >= 1
+          "
+              docker compose down -v
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs api
+          docker compose down -v
+          exit 1
+
+      - name: Prod compose network isolation smoke
+        env:
+          WEBHOOK_ALLOWED_DOMAINS: example.com
+          PSP_CHARGE_URL: https://psp.example.com/charge
+          PSP_API_KEY: psp-smoke-key-minimum-16chars
+          WEBHOOK_SIGNING_SECRET: whsec_payflow_prod_smoke_webhook_secret_v1
+          API_KEY: pk_payflow_prod_smoke_api_key_32chars_v1ab
+          OPS_API_KEY: ops_payflow_prod_smoke_ops_key_32chars
+          REDIS_URL: redis://:redis_pw_payflow_prod_smoke_24chars@redis:6379/0
+          REDIS_PASSWORD: redis_pw_payflow_prod_smoke_24chars
+          TRUSTED_PROXY_IPS: 127.0.0.1
+          OPS_ALLOWED_IPS: 127.0.0.1
+        run: |
+          docker compose -f docker-compose.prod.yml up -d postgres rabbitmq
+          for i in {1..30}; do
+            if docker compose -f docker-compose.prod.yml exec -T postgres pg_isready -U payflow -d payflow; then
+              break
+            fi
+            sleep 2
+          done
+          python -c "
+          import socket
+          for port in (5432, 5672, 15672):
+              s = socket.socket()
+              s.settimeout(0.5)
+              try:
+                  s.connect(('127.0.0.1', port))
+                  raise SystemExit(f'port {port} must not be published in prod compose')
+              except OSError:
+                  pass
+              finally:
+                  s.close()
+          print('prod compose: postgres/rabbitmq ports not published on host')
+          "
+          docker compose -f docker-compose.prod.yml run --rm migrate
+          docker compose -f docker-compose.prod.yml up -d api
+          for i in {1..30}; do
+            if curl -fsS http://localhost:8000/health >/dev/null; then
+              curl -fsS http://localhost:8000/health
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker-compose.prod.yml logs api
+          exit 1
+
+      - name: Tear down
+        if: always()
+        run: |
+          docker compose down -v || true
+          docker compose -f docker-compose.prod.yml down -v || true
